@@ -1,0 +1,12 @@
+; DO NOT EDIT (unless you know what you are doing)
+;
+; This subdirectory is a git "subrepo", and this file is maintained by the
+; git-subrepo command. See https://github.com/ingydotnet/git-subrepo#readme
+;
+[subrepo]
+	remote = https://github.com/ag-grid/ag-shared.git
+	branch = latest
+	commit = e28574f98fdffd9a3e1b9f03a63ec844a6d848e8
+	parent = d1d5936813bd20150cc1ff101bebd06503ab2a1f
+	method = rebase
+	cmdver = 0.4.9

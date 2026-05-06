@@ -1,0 +1,527 @@
+/* eslint-disable no-empty-pattern */
+import type { Locator, Page, TestType } from '@playwright/test';
+import { test as base, expect as playwrightExpect } from '@playwright/test';
+import { CacheRoute } from 'playwright-network-cache';
+
+import { type AgModuleName, wrapAgTestIdFor } from 'ag-grid-community';
+
+import { applyCpuThrottle, clearCpuThrottle } from './test/applyCpuThrottle';
+import { type AsyncGridApi, type EventLog, createRemoteGridApiProxy } from './test/remoteGridapi';
+import { shouldBeAsyncGuard } from './test/shouldBeAsyncGuard';
+
+type ExtractFixtures<T> = T extends TestType<infer A, infer O> ? A & O : never;
+
+// Extract the fixtures from the base test type as Playwright doesn't export them directly
+type PlaywrightFixtures = ExtractFixtures<typeof base>;
+
+type AgIdFor = ReturnType<typeof wrapAgTestIdFor<Locator>>;
+type LoadPageOptions = {
+    prod: boolean;
+    version: string;
+};
+
+type RemoteGrid = ((page: Page, gridId?: string) => AsyncGridApi) & {
+    eventLog: EventLog;
+    waitForEventlog: (timeoutMs: number) => Promise<EventLog>;
+};
+
+export type AgGridFixtures = {
+    agFramework: AgFramework;
+    agExampleUrl?: AgExampleUrl;
+    /**
+     * A locator to get the ag-grid test ID for a specific cell or element.
+     */
+    agIdFor: AgIdFor;
+    loadPageOptions?: LoadPageOptions;
+    agModules?: AgModuleName[];
+    remoteGrid: RemoteGrid;
+    cpuThrottle?: number;
+};
+
+type CacheFixtures = {
+    cacheRoute?: CacheRoute;
+    bypassRequestCache: boolean;
+};
+
+type TestFixtures = PlaywrightFixtures & AgGridFixtures & CacheFixtures;
+
+type AgExampleUrl = `${string}/${string}`;
+const reactFunctionalTsDev = 'reactFunctionalTs_Dev' as const;
+const ALL_FRAMEWORKS = [
+    'typescript',
+    'vanilla',
+    // 'reactFunctional', // These are computed from reactFunctionalTs by Typescript stripping the types so very unlikely to result in different errors to the typescript version
+    'reactFunctionalTs',
+    reactFunctionalTsDev,
+    'angular',
+    'vue3',
+] as const;
+type AgFramework = (typeof ALL_FRAMEWORKS)[number];
+
+// Filter frameworks based on FRAMEWORK environment variable
+function getFilteredFrameworks(): readonly AgFramework[] {
+    const frameworkFilter = process.env.FRAMEWORK;
+    if (frameworkFilter) {
+        const requestedFramework = frameworkFilter as AgFramework;
+        if (ALL_FRAMEWORKS.includes(requestedFramework)) {
+            return [requestedFramework] as const;
+        } else {
+            throw new Error(
+                `Invalid framework specified in FRAMEWORK environment variable: ${frameworkFilter}. Valid options are: ${ALL_FRAMEWORKS.join(', ')}`
+            );
+        }
+    }
+    return ALL_FRAMEWORKS;
+}
+
+const FILTERED_FRAMEWORKS = getFilteredFrameworks();
+
+const licenseTexts = [
+    '****************************************************************************************************************************',
+    '************************************************ AG Grid Enterprise License ************************************************',
+    '************************************************** License Key Not Found ***************************************************',
+    '* All AG Grid Enterprise features are unlocked for trial.                                                                  *',
+    '* If you want to hide the watermark please email info@ag-grid.com for a trial license key.                                 *',
+    '***************************************** AG Grid and AG Charts Enterprise License *****************************************',
+    '* All AG Grid and AG Charts Enterprise features are unlocked for trial.                                                    *',
+];
+
+// TEMPORARY: maybe need a cleaner way of ignoring these warnings for specific tests
+// Errors that we want to exclude from the test based on partial text match
+const excludeErrors = [
+    'AG Grid: Using custom components without `reactiveCustomComponents = true` is deprecated.',
+    'ERROR ResizeObserver loop completed with undelivered notifications',
+    // This error is thrown when a favicon is not found which is not relevant to the test
+    'Failed to load resource: the server responded with a status of 404 ()',
+
+    // Firefox specific errors that we want to ignore
+    'InstallTrigger is deprecated and will be removed in the future.',
+    'onmozfullscreenchange is deprecated.',
+    'onmozfullscreenerror is deprecated.',
+    // Emitted by systemjs@0.19.47 (loaded via the SystemJS plunker template); not under our control
+    'Window.fullScreen attribute is deprecated and will be removed in the future.',
+    'XML Parsing Error: not well-formed',
+    'XML Parsing Error: syntax error',
+    'Layout was forced before the page was fully loaded. If stylesheets are not yet loaded this may cause a flash of unstyled content.',
+    'Request to access cookie or storage on “<URL>” was blocked because it came from a tracker and Enhanced Tracking Protection is enabled.',
+    'This site appears to use a scroll-linked positioning effect.',
+];
+
+export function setupConsoleExpectations(page: Page) {
+    const errors: string[] = [];
+
+    // catch any errors or warnings and fail the test
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' || msg.type() === 'warning') {
+            const text = msg.text();
+            if (!licenseTexts.includes(text)) {
+                if (excludeErrors.some((e) => text.includes(e))) {
+                    test.skip(false, text);
+                } else {
+                    errors.push(text);
+                }
+            }
+        }
+    });
+
+    return errors;
+}
+
+async function loadPage(
+    page: Page,
+    agExampleUrl: AgExampleUrl,
+    agFramework: (typeof ALL_FRAMEWORKS)[number],
+    loadPageOptions: LoadPageOptions | undefined,
+    agModules: AgModuleName[] | undefined
+): Promise<Page> {
+    const queryOptions: any = {
+        enableTestIds: 'true',
+    };
+
+    if (loadPageOptions?.prod) {
+        queryOptions.prod = 'true';
+    } else if (loadPageOptions?.prod === false || agFramework === reactFunctionalTsDev) {
+        queryOptions.prod = 'false';
+    }
+
+    if (loadPageOptions?.version) {
+        queryOptions.version = loadPageOptions.version;
+    }
+
+    if (agModules && agModules.length > 0) {
+        queryOptions.modules = agModules.join(',');
+    }
+
+    const queryParams = new URLSearchParams(queryOptions);
+    const urlFramework = agFramework === reactFunctionalTsDev ? 'reactFunctionalTs' : agFramework;
+
+    await page.goto(`./examples/${agExampleUrl}/${urlFramework}?${queryParams.toString()}`);
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForLoadState('load');
+    // await page.waitForLoadState('networkidle'); Not recommended by Playwright as can lead to tests hanging
+
+    return page;
+}
+
+export const extended = base.extend<TestFixtures>({
+    agExampleUrl: [({}, use) => use(undefined), { option: true }],
+    agFramework: [({}, use) => use(ALL_FRAMEWORKS[0]), { option: true }],
+    agIdFor: [
+        ({ page }, use) => {
+            const wrap = wrapAgTestIdFor((testId: string) => page.getByTestId(testId));
+            if (process.env.PRE_34_VERSION) {
+                prev34WrapAdapter(wrap, page);
+            }
+            return use(wrap);
+        },
+        { option: true },
+    ],
+    bypassRequestCache: [false, { option: true }],
+    loadPageOptions: [({}, use) => use(undefined), { option: true }],
+    agModules: [undefined, { option: true }],
+    cacheRoute: [
+        async ({ page, bypassRequestCache }: TestFixtures, use: (r?: CacheRoute) => Promise<void>) => {
+            if (bypassRequestCache) {
+                await use(undefined);
+                return;
+            }
+
+            const cdnPatterns = bypassRequestCache
+                ? []
+                : [
+                      /* jsdelivr */ /cdn\.jsdelivr\.net/,
+                      /* fonts.googleapis */ /fonts\.googleapis\.com/,
+                      /* fonts.gstatic */ /fonts\.gstatic\.com/,
+                      /* ag-grid */ /www\.ag-grid\.com/,
+
+                      // No localhost caching due to known issues with Playwright and localhost caching
+                      // https://github.com/vitalets/playwright-network-cache/issues/6
+                      // https://github.com/microsoft/playwright/issues/12148
+                  ];
+
+            const cacheRoute = new CacheRoute(page, {
+                baseDir: '.playwright-network-cache',
+                ttlMinutes: 60, // refresh after 60 minutes, long enough for build to complete
+
+                match: (req) => {
+                    try {
+                        return cdnPatterns.some((re) => re.test(new URL(req.url()).hostname));
+                    } catch {
+                        return false;
+                    }
+                },
+            });
+
+            await cacheRoute.ALL('**/*'); // send all requests to cacheRoute handler
+
+            await use(cacheRoute);
+        },
+        { option: true },
+    ],
+    remoteGrid: [
+        ({ page }, use) => {
+            const eventLog: any[] = [];
+
+            const fn = (page: Page, gridId: string) => createRemoteGridApiProxy(page, gridId, eventLog);
+            fn.eventLog = eventLog;
+            fn.waitForEventlog = async (timeoutMs: number) => {
+                await page.waitForTimeout(timeoutMs);
+                return eventLog;
+            };
+
+            use(fn as unknown as RemoteGrid);
+        },
+        { option: true },
+    ],
+    cpuThrottle: [undefined, { option: true }],
+});
+
+const frameworkTest =
+    (agFramework: AgFramework) =>
+    /**
+     * Run the test against a specific framework.
+     * @param testName Names of this test case. Useful if running multiple tests against the same example.
+     * @param testBody The test body function that will be executed for each framework.
+     */
+    (testName: string | undefined, testBody: (fixtures: TestFixtures) => Promise<void>): void => {
+        extended.use({ agFramework });
+
+        // cachedRoute needs to be destructured in testWrapper for Playwright to initialise it correctly
+        const testWrapper = async (
+            {
+                page,
+                agExampleUrl,
+                agIdFor,
+                cacheRoute: _,
+                loadPageOptions,
+                remoteGrid,
+                agModules,
+                cpuThrottle,
+                baseURL,
+                request,
+                context,
+            }: TestFixtures,
+            testInfo: any
+        ) => {
+            if (!agExampleUrl) {
+                throw new Error(
+                    `Missing 'setAgExampleUrl(import.meta)' in the test file. This is required to set the example URL for the test.`
+                );
+            }
+
+            // Would be nice if this logic could be done so that the test is not even created rather than skipped
+            if (process.env.FRAMEWORK && process.env.FRAMEWORK !== agFramework) {
+                test.skip(true, `Skipping ${agFramework} as not the selected framework ${process.env.FRAMEWORK}.`);
+            }
+
+            await loadPage(page, agExampleUrl, agFramework, loadPageOptions, agModules);
+            await applyCpuThrottle({ page, cpuThrottle }, testInfo);
+            await testBody({
+                page,
+                agExampleUrl,
+                agIdFor,
+                agFramework,
+                loadPageOptions,
+                remoteGrid,
+                baseURL,
+                request,
+                context,
+            } as TestFixtures);
+            await clearCpuThrottle({ page, cpuThrottle });
+        };
+
+        if (testName) {
+            extended.describe(testName, () => {
+                let errors: string[];
+                extended.beforeEach(async ({ page }) => {
+                    errors = setupConsoleExpectations(page);
+                });
+
+                extended(`${agFramework} (only)`, testWrapper);
+
+                extended.afterEach(async ({ page }) => {
+                    await checkForErrorsAndTearDownExample(errors, page);
+                });
+            });
+        } else {
+            extended(`${agFramework}`, testWrapper);
+        }
+    };
+
+/**
+ * Run the same test against all frameworks (or filtered frameworks based on FRAMEWORK env var).
+ * @param testName Names of this test case. Useful if running multiple tests against the same example.
+ * @param testBody The test body function that will be executed for each framework.
+ */
+const eachFramework = (testName: string, testBody: (fixtures: TestFixtures) => Promise<void>) => {
+    extended.describe(testName, () => {
+        let errors: string[];
+        extended.beforeEach(async ({ page }) => {
+            errors = setupConsoleExpectations(page);
+        });
+
+        FILTERED_FRAMEWORKS.forEach((framework) => frameworkTest(framework)(undefined, testBody));
+
+        extended.afterEach(async ({ page }) => {
+            await checkForErrorsAndTearDownExample(errors, page);
+        });
+    });
+};
+
+async function checkForErrorsAndTearDownExample(errors: string[], page: Page) {
+    // If the test was skipped, don't check for errors that might have been logged about a missing example URL
+    // or other errors that are expected when skipping a test
+    if (test.info().status === 'skipped') {
+        return;
+    }
+    // log url if any errors
+    if (test.info().status === 'failed') {
+        // eslint-disable-next-line no-console
+        console.log(`Test failed, page URL: ${page.url()}`);
+    }
+
+    if (errors.length > 0) {
+        const errorMessage = `Error / Warnings found in console:\n\n - ${errors.join('\n\n - ')}\n\n${page.url()}`;
+
+        expect(errors.length, errorMessage).toBe(0);
+        errors = [];
+    }
+
+    let exampleRemoved = false;
+    await page.evaluate(() => {
+        const win: any = window;
+        if (win.tearDownExample) {
+            win.tearDownExample();
+            exampleRemoved = true;
+        }
+    });
+    if (exampleRemoved) {
+        const root = page.locator('.ag-root-wrapper');
+        await root.waitFor({ state: 'detached' });
+    }
+
+    expect(errors, 'Example Errors during destruction').toEqual([]);
+
+    if (errors.length > 0) {
+        const errorMessage = `Error / Warnings found in console:\n\n - ${errors.join('\n\n - ')}\n\n${page.url()}`;
+        expect(errors.length, errorMessage).toBe(0);
+    }
+
+    // Ensure any routes created by the CacheRoute are removed to avoid warnings in the logs
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+}
+
+function prev34WrapAdapter(wrap: ReturnType<typeof wrapAgTestIdFor<any>>, page: Page) {
+    wrap.cell = (rowId: string | null, colId: string | null) => {
+        const index = parseInt(rowId ?? '') + 1; // pre-34 rowIds were 1-indexed
+
+        const discriminator = `[row-id="${isNaN(index) ? rowId : index}"]`;
+
+        return page.locator(`:nth-match(.ag-row${discriminator} .ag-cell[col-id="${colId}"], 1)`);
+    };
+    wrap.autoGroupCell = (rowId: string | null) => wrap.cell(rowId, 'ag-Grid-AutoColumn');
+    wrap.fillHandle = () => page.locator('.ag-row .ag-cell .ag-fill-handle');
+    wrap.headerCell = (colId: string | null) => page.locator(`.ag-header-cell[col-id="${colId}"]`);
+    wrap.headerFilterButton = (colId: string | null) =>
+        page.locator(`.ag-header-cell[col-id="${colId}"] .ag-header-cell-filter-button`);
+    wrap.filterInstancePickerDisplay = (_: { source: string }) => page.locator(`.ag-picker-field-icon`);
+    wrap.numberFilterInstanceInput = (_: { source: string }) =>
+        page.locator(`.ag-input-field-input.ag-number-field-input[placeholder="Filter..."]`);
+    wrap.rowNode = (rowId: string | null) => page.locator(`.ag-row[row-id="${rowId}"]`);
+}
+
+/**
+ * Set the example URL for the tests.
+ * @param importMeta The import.meta object from the module where this function is called.
+ */
+function setAgExampleUrl(importMeta: ImportMeta): AgExampleUrl {
+    const pSegment = importMeta.url.split('/');
+
+    const page = pSegment[pSegment.length - 4];
+    const example = pSegment[pSegment.length - 2];
+
+    const agExampleUrl = `${page}/${example}` as AgExampleUrl;
+    extended.use({ agExampleUrl });
+    return agExampleUrl;
+}
+
+export const agExample = (importMeta: ImportMeta, callback: () => any) => {
+    base.describe(setAgExampleUrl(importMeta), () => {
+        callback();
+    });
+};
+
+// Expose call for each framework
+const singleFrameworkTests: { [K in AgFramework]: ReturnType<typeof frameworkTest> } = {
+    typescript: frameworkTest('typescript'),
+    vanilla: frameworkTest('vanilla'),
+    reactFunctionalTs: frameworkTest('reactFunctionalTs'),
+    reactFunctionalTs_Dev: frameworkTest('reactFunctionalTs_Dev'),
+    angular: frameworkTest('angular'),
+    vue3: frameworkTest('vue3'),
+} as const;
+
+const agGridTestExtension = {
+    eachFramework: process.env.PRE_34_VERSION ? frameworkTest('vanilla') : eachFramework,
+    agExample,
+};
+
+type ExternalTestType = typeof extended & typeof agGridTestExtension & typeof singleFrameworkTests;
+
+const test = Object.assign(extended, agGridTestExtension, singleFrameworkTests) as ExternalTestType;
+
+const expect = shouldBeAsyncGuard<typeof extended.expect>(playwrightExpect);
+const describe = test.describe;
+
+export { expect, describe, test };
+
+export async function dragFillHandleOverTo(fillHandle: Locator, target: Locator) {
+    return dragOverTo(fillHandle, target, 'bottomRight');
+}
+
+export async function dragOverTo(source: Locator, target: Locator, offsetPosition?: 'bottomRight') {
+    const { mouse } = source.page();
+    await source.hover();
+    await source.hover();
+    await mouse.down();
+
+    let hoverParams = undefined;
+    if (offsetPosition === 'bottomRight') {
+        // Hover near the bottom right of the target cell to ensure we're in the cell's drop zone and not just near it which can cause issues with mouse events not firing
+        const box = await target.boundingBox();
+        hoverParams = {
+            position: {
+                x: box ? box.width - 10 : 0,
+                y: box ? box.height - 10 : 0,
+            },
+        };
+    }
+    await target.hover(hoverParams);
+    await target.hover(hoverParams);
+
+    await mouse.up();
+}
+
+/**
+ * Waits until row animations have settled — i.e. no "zombie" rows remain in the DOM.
+ *
+ * Row animations leave zombie rows in the DOM for ~400ms. A zombie and its
+ * replacement share the same `row-id`, causing strict-mode locators to throw a
+ * "resolved to N elements" error. Call this helper after any action that triggers
+ * row expansion/collapse before making strict-mode assertions.
+ *
+ * Implementation notes:
+ * - Yields one animation frame first so that any pending DOM mutations from the
+ *   preceding action are applied before polling begins (avoids a false early pass).
+ * - Checks uniqueness within each row container independently. AG Grid renders the
+ *   same logical row in multiple containers (left-pinned, center, right-pinned);
+ *   those cross-container duplicates are permanent and expected, so a global
+ *   uniqueness check would hang on grids with pinned columns.
+ */
+export async function waitForRowAnimations(page: Page) {
+    // Flush any pending microtasks / rAF callbacks so DOM mutations from the
+    // preceding action are visible before we start polling.
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(resolve)));
+
+    await page.waitForFunction(() => {
+        // AG Grid renders rows across several named containers. Zombie rows only
+        // appear as duplicates *within* the same container, not across containers.
+        const centerContainerSelectors = [
+            '.ag-center-cols-container',
+            '.ag-sticky-top-container',
+            '.ag-sticky-bottom-container',
+            '.ag-floating-top-container',
+            '.ag-floating-bottom-container',
+        ].join(', ');
+
+        for (const container of document.querySelectorAll(centerContainerSelectors)) {
+            const seen = new Set<string>();
+            for (const row of container.querySelectorAll('.ag-row')) {
+                const rowId = row.getAttribute('row-id');
+                if (!rowId) {
+                    continue;
+                }
+                if (seen.has(rowId)) {
+                    return false;
+                }
+                seen.add(rowId);
+            }
+        }
+        return true;
+    });
+}
+
+export async function clickAllButtons(page: Page) {
+    // Click all visible buttons in the grid example
+    // Don't use buttons within the ag-root-wrapper as these are not part of the example
+    // and will cause the test to fail if they are clicked
+    const buttons = page.locator('button:visible:not([disabled]):not(.ag-root-wrapper button):not(.ag-chart button)');
+    const buttonCount = await buttons.count();
+    for (let i = 0; i < buttonCount; i++) {
+        await buttons.nth(i).click();
+    }
+}
+
+export { ensureGridReady, waitForGridContent } from './test/remoteGridapi';
+export { repeat } from './test/repeat';
+export { scrollGridRelative } from './test/scrollGridRelative';

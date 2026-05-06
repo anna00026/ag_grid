@@ -1,0 +1,32 @@
+@mixin output {
+    .ag-root-wrapper,
+    .ag-dnd-ghost {
+        background-color: var(--ag-wrapper-background-color);
+    }
+
+    .ag-sticky-top,
+    .ag-sticky-bottom {
+        background-color: var(--ag-data-background-color);
+    }
+
+    .ag-sticky-bottom {
+        .ag-pinned-left-sticky-bottom,
+        .ag-sticky-bottom-container,
+        .ag-pinned-right-sticky-bottom {
+            border-top: var(--ag-row-border-style) var(--ag-row-border-color) var(--ag-row-border-width);
+        }
+    }
+
+    .ag-root-wrapper,
+    .ag-popup {
+        --ag-indentation-level: 0;
+    }
+
+    [class*='ag-theme-'] {
+        -webkit-font-smoothing: antialiased;
+        font-family: var(--ag-font-family);
+        font-size: var(--ag-font-size);
+        line-height: normal;
+        color: var(--ag-foreground-color);
+    }
+}

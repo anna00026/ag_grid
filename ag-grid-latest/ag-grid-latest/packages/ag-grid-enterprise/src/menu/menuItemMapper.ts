@@ -1,0 +1,654 @@
+import type {
+    AgColumn,
+    ColumnEventType,
+    DefaultMenuItem,
+    GetNoteParams,
+    IAggFuncService,
+    IColsService,
+    INoteAccess,
+    INotesService,
+    LocaleTextFunc,
+    MenuItemDef,
+    NamedBean,
+    RowNode,
+    SortDef,
+} from 'ag-grid-community';
+import {
+    BeanStub,
+    _createIconNoSpan,
+    _exists,
+    _getRowNode,
+    _normalizeSortType,
+    _resetColumnState,
+    _warn,
+} from 'ag-grid-community';
+
+import { getGroupingLocaleText, isRowGroupColLocked } from '../rowGrouping/rowGroupingUtils';
+import type { ChartMenuItemMapper } from './chartMenuItemMapper';
+import type { ColumnChooserFactory } from './columnChooserFactory';
+import { validateMenuItem } from './menuItemValidations';
+
+export const MENU_ITEM_SEPARATOR = 'separator';
+
+export function _normaliseSeparators<T>(array: T[], separator: T) {
+    if (!array?.length) {
+        return;
+    }
+
+    let writeIndex = 0;
+    let lastItemWasSeparator = true;
+
+    for (const item of array) {
+        const isSeparator = item === separator;
+
+        if (isSeparator && lastItemWasSeparator) {
+            continue;
+        }
+
+        array[writeIndex++] = item;
+        lastItemWasSeparator = isSeparator;
+    }
+
+    if (writeIndex > 0 && array[writeIndex - 1] === separator) {
+        writeIndex--;
+    }
+
+    array.length = writeIndex;
+}
+
+const SORT_MENU_ITEM_TO_MENU_ACTION_PARAMS: Record<
+    string,
+    { fallback: string; getSortDef: (col?: AgColumn) => SortDef }
+> = {
+    sortAscending: { fallback: 'Sort Ascending', getSortDef: () => ({ type: 'default', direction: 'asc' }) },
+    sortDescending: {
+        fallback: 'Sort Descending',
+        getSortDef: () => ({ type: 'default', direction: 'desc' }),
+    },
+    sortAbsoluteAscending: {
+        fallback: 'Sort Absolute Ascending',
+        getSortDef: () => ({ type: 'absolute', direction: 'asc' }),
+    },
+    sortAbsoluteDescending: {
+        fallback: 'Sort Absolute Descending',
+        getSortDef: () => ({ type: 'absolute', direction: 'desc' }),
+    },
+    sortUnSort: {
+        fallback: 'Clear Sort',
+        getSortDef: (column: AgColumn) => ({ type: _normalizeSortType(column.getSortDef()?.type), direction: null }),
+    },
+};
+
+export class MenuItemMapper extends BeanStub implements NamedBean {
+    beanName = 'menuItemMapper' as const;
+
+    public mapWithStockItems(
+        originalList: (MenuItemDef | DefaultMenuItem)[],
+        column: AgColumn | null,
+        node: RowNode | null,
+        noteParams: GetNoteParams | undefined,
+        sourceElement: () => HTMLElement,
+        source: ColumnEventType
+    ): (MenuItemDef | 'separator')[] {
+        if (!originalList) {
+            return [];
+        }
+
+        const resultList: (MenuItemDef | 'separator')[] = [];
+
+        const localeTextFunc = this.getLocaleTextFunc();
+        const { beans, gos } = this;
+        const {
+            pinnedCols,
+            colAutosize,
+            aggFuncSvc,
+            rowGroupColsSvc,
+            colNames,
+            colModel,
+            clipboardSvc,
+            expansionSvc,
+            focusSvc,
+            csvCreator,
+            excelCreator,
+            menuSvc,
+            colChooserFactory,
+            sortSvc,
+            chartMenuItemMapper,
+            valueColsSvc,
+            pinnedRowModel,
+            notesSvc,
+        } = beans;
+
+        const getStockMenuItem = (
+            key: DefaultMenuItem,
+            column: AgColumn | null,
+            sourceElement: () => HTMLElement,
+            source: ColumnEventType
+        ): MenuItemDef | 'separator' | null => {
+            validateMenuItem(gos, key);
+
+            switch (key) {
+                case 'pinSubMenu':
+                    return pinnedCols && column
+                        ? {
+                              name: localeTextFunc('pinColumn', 'Pin Column'),
+                              icon: _createIconNoSpan('menuPin', beans, null),
+                              subMenu: ['clearPinned', 'pinLeft', 'pinRight'],
+                          }
+                        : null;
+                case 'pinLeft':
+                    return pinnedCols && column
+                        ? {
+                              name: localeTextFunc('pinLeft', 'Pin Left'),
+                              action: () => pinnedCols.setColsPinned([column], 'left', source),
+                              checked: !!column && column.isPinnedLeft(),
+                          }
+                        : null;
+                case 'pinRight':
+                    return pinnedCols && column
+                        ? {
+                              name: localeTextFunc('pinRight', 'Pin Right'),
+                              action: () => pinnedCols.setColsPinned([column], 'right', source),
+                              checked: !!column && column.isPinnedRight(),
+                          }
+                        : null;
+                case 'clearPinned':
+                    return pinnedCols && column
+                        ? {
+                              name: localeTextFunc('noPin', 'No Pin'),
+                              action: () => pinnedCols.setColsPinned([column], null, source),
+                              checked: !!column && !column.isPinned(),
+                          }
+                        : null;
+                case 'pinRowSubMenu': {
+                    const enableRowPinning = gos.get('enableRowPinning');
+                    const subMenu: string[] = [];
+                    const pinned = node?.rowPinned ?? node?.pinnedSibling?.rowPinned;
+
+                    if (pinned) {
+                        subMenu.push('unpinRow');
+                    }
+
+                    if (enableRowPinning && enableRowPinning !== 'bottom' && pinned != 'top') {
+                        subMenu.push('pinTop');
+                    }
+
+                    if (enableRowPinning && enableRowPinning !== 'top' && pinned != 'bottom') {
+                        subMenu.push('pinBottom');
+                    }
+
+                    return pinnedRowModel?.isManual()
+                        ? {
+                              name: localeTextFunc('pinRow', 'Pin Row'),
+                              icon: _createIconNoSpan('rowPin', beans, column),
+                              subMenu,
+                          }
+                        : null;
+                }
+                case 'pinTop':
+                    return pinnedRowModel?.isManual()
+                        ? {
+                              name: localeTextFunc('pinTop', 'Pin to Top'),
+                              icon: _createIconNoSpan('rowPinTop', beans, column),
+                              action: ({ node, column }) =>
+                                  node && pinnedRowModel.pinRow(node as RowNode, 'top', column as AgColumn | null),
+                          }
+                        : null;
+                case 'pinBottom':
+                    return pinnedRowModel?.isManual()
+                        ? {
+                              name: localeTextFunc('pinBottom', 'Pin to Bottom'),
+                              icon: _createIconNoSpan('rowPinBottom', beans, column),
+                              action: ({ node, column }) =>
+                                  node && pinnedRowModel.pinRow(node as RowNode, 'bottom', column as AgColumn | null),
+                          }
+                        : null;
+                case 'unpinRow':
+                    return pinnedRowModel?.isManual()
+                        ? {
+                              name: localeTextFunc('unpinRow', 'Unpin Row'),
+                              icon: _createIconNoSpan('rowUnpin', beans, column),
+                              action: ({ node, column }) =>
+                                  node && pinnedRowModel.pinRow(node as RowNode, null, column as AgColumn | null),
+                          }
+                        : null;
+                case 'valueAggSubMenu':
+                    if (aggFuncSvc && valueColsSvc && (column?.primary || column?.colDef.pivotValueColumn)) {
+                        return {
+                            name: localeTextFunc('valueAggregation', 'Value Aggregation'),
+                            icon: _createIconNoSpan('menuValue', beans, null),
+                            subMenu: createAggregationSubMenu(column, aggFuncSvc, valueColsSvc, localeTextFunc),
+                            disabled: gos.get('functionsReadOnly'),
+                        };
+                    } else {
+                        return null;
+                    }
+                case 'autoSizeThis':
+                    return colAutosize
+                        ? {
+                              name: localeTextFunc('autosizeThisColumn', 'Autosize This Column'),
+                              action: () =>
+                                  column && colAutosize.autoSizeColumn(column, source, gos.get('skipHeaderOnAutoSize')),
+                          }
+                        : null;
+                case 'autoSizeAll':
+                    return colAutosize
+                        ? {
+                              name: localeTextFunc('autosizeAllColumns', 'Autosize All Columns'),
+                              action: () =>
+                                  colAutosize.autoSizeAllColumns({
+                                      source,
+                                      skipHeader: gos.get('skipHeaderOnAutoSize'),
+                                  }),
+                          }
+                        : null;
+                case 'rowGroup':
+                    return rowGroupColsSvc
+                        ? {
+                              name: getGroupingLocaleText(
+                                  localeTextFunc,
+                                  'groupBy',
+                                  colNames.getDisplayNameForColumn(column, 'header')!
+                              ),
+                              disabled:
+                                  gos.get('functionsReadOnly') ||
+                                  column?.isRowGroupActive() ||
+                                  !column?.colDef.enableRowGroup,
+                              action: () => rowGroupColsSvc.addColumns([column], source),
+                              icon: _createIconNoSpan('menuAddRowGroup', beans, null),
+                          }
+                        : null;
+                case 'rowUnGroup': {
+                    if (rowGroupColsSvc && gos.isModuleRegistered('SharedRowGrouping')) {
+                        const showRowGroup = column?.colDef.showRowGroup;
+                        const lockedGroups = gos.get('groupLockGroupColumns');
+                        let name: string;
+                        let disabled: boolean;
+                        let action: () => void;
+                        // Handle single auto group column
+                        if (showRowGroup === true) {
+                            name = localeTextFunc('ungroupAll', 'Un-Group All');
+                            disabled =
+                                gos.get('functionsReadOnly') ||
+                                lockedGroups === -1 ||
+                                lockedGroups >= (rowGroupColsSvc.columns.length ?? 0);
+                            action = () =>
+                                rowGroupColsSvc.setColumns(rowGroupColsSvc.columns.slice(0, lockedGroups), source);
+                        } else if (typeof showRowGroup === 'string') {
+                            // Handle multiple auto group columns
+                            const underlyingColumn = colModel.getColDefCol(showRowGroup);
+                            const ungroupByName =
+                                underlyingColumn != null
+                                    ? colNames.getDisplayNameForColumn(underlyingColumn, 'header')
+                                    : showRowGroup;
+                            name = getGroupingLocaleText(localeTextFunc, 'ungroupBy', ungroupByName!);
+                            disabled = gos.get('functionsReadOnly') || isRowGroupColLocked(underlyingColumn, beans);
+                            action = () => {
+                                rowGroupColsSvc.removeColumns([showRowGroup], source);
+                            };
+                        } else {
+                            // Handle primary column
+                            name = getGroupingLocaleText(
+                                localeTextFunc,
+                                'ungroupBy',
+                                colNames.getDisplayNameForColumn(column, 'header')!
+                            );
+                            disabled =
+                                gos.get('functionsReadOnly') ||
+                                !column?.isRowGroupActive() ||
+                                !column?.colDef.enableRowGroup ||
+                                isRowGroupColLocked(column, beans);
+                            action = () => rowGroupColsSvc.removeColumns([column], source);
+                        }
+                        return {
+                            name,
+                            disabled,
+                            action,
+                            icon: _createIconNoSpan('menuRemoveRowGroup', beans, null),
+                        };
+                    } else {
+                        return null;
+                    }
+                }
+                case 'resetColumns':
+                    return {
+                        name: localeTextFunc('resetColumns', 'Reset Columns'),
+                        action: () => _resetColumnState(beans, source),
+                    };
+                case 'expandAll':
+                    return expansionSvc
+                        ? {
+                              name: localeTextFunc('expandAll', 'Expand All Row Groups'),
+                              action: () => expansionSvc.expandAll(true),
+                          }
+                        : null;
+                case 'contractAll':
+                    return expansionSvc
+                        ? {
+                              name: localeTextFunc('collapseAll', 'Collapse All Row Groups'),
+                              action: () => expansionSvc.expandAll(false),
+                          }
+                        : null;
+                case 'copy':
+                    return clipboardSvc
+                        ? {
+                              name: localeTextFunc('copy', 'Copy'),
+                              shortcut: localeTextFunc('ctrlC', 'Ctrl+C'),
+                              icon: _createIconNoSpan('clipboardCopy', beans, null),
+                              action: () => clipboardSvc.copyToClipboard(),
+                          }
+                        : null;
+                case 'copyWithHeaders':
+                    return clipboardSvc
+                        ? {
+                              name: localeTextFunc('copyWithHeaders', 'Copy with Headers'),
+                              // shortcut: localeTextFunc('ctrlC','Ctrl+C'),
+                              icon: _createIconNoSpan('clipboardCopy', beans, null),
+                              action: () => clipboardSvc.copyToClipboard({ includeHeaders: true }),
+                          }
+                        : null;
+                case 'copyWithGroupHeaders':
+                    return clipboardSvc
+                        ? {
+                              name: localeTextFunc('copyWithGroupHeaders', 'Copy with Group Headers'),
+                              // shortcut: localeTextFunc('ctrlC','Ctrl+C'),
+                              icon: _createIconNoSpan('clipboardCopy', beans, null),
+                              action: () =>
+                                  clipboardSvc.copyToClipboard({ includeHeaders: true, includeGroupHeaders: true }),
+                          }
+                        : null;
+                case 'cut':
+                    if (clipboardSvc) {
+                        const focusedCell = focusSvc.getFocusedCell();
+                        const rowNode = focusedCell ? _getRowNode(beans, focusedCell) : null;
+                        const isEditable = rowNode ? focusedCell?.column.isCellEditable(rowNode) : false;
+                        return {
+                            name: localeTextFunc('cut', 'Cut'),
+                            shortcut: localeTextFunc('ctrlX', 'Ctrl+X'),
+                            icon: _createIconNoSpan('clipboardCut', beans, null),
+                            disabled: !isEditable || gos.get('suppressCutToClipboard'),
+                            action: () => clipboardSvc.cutToClipboard(undefined, 'contextMenu'),
+                        };
+                    } else {
+                        return null;
+                    }
+                case 'paste':
+                    if (clipboardSvc) {
+                        const isPasteBlocked =
+                            gos.get('suppressClipboardApi') ||
+                            gos.get('suppressClipboardPaste') ||
+                            !column ||
+                            !node ||
+                            !column.isCellEditable(node) ||
+                            column.isSuppressPaste(node);
+
+                        return {
+                            name: localeTextFunc('paste', 'Paste'),
+                            shortcut: localeTextFunc('ctrlV', 'Ctrl+V'),
+                            icon: _createIconNoSpan('clipboardPaste', beans, null),
+                            disabled: isPasteBlocked,
+                            action: () => clipboardSvc.pasteFromClipboard(),
+                        };
+                    } else {
+                        return null;
+                    }
+                case 'export': {
+                    const exportSubMenuItems: string[] = [];
+
+                    if (!gos.get('suppressCsvExport') && csvCreator) {
+                        exportSubMenuItems.push('csvExport');
+                    }
+                    if (!gos.get('suppressExcelExport') && excelCreator) {
+                        exportSubMenuItems.push('excelExport');
+                    }
+                    return exportSubMenuItems.length
+                        ? {
+                              name: localeTextFunc('export', 'Export'),
+                              subMenu: exportSubMenuItems,
+                              icon: _createIconNoSpan('save', beans, null),
+                          }
+                        : null;
+                }
+                case 'csvExport':
+                    return csvCreator
+                        ? {
+                              name: localeTextFunc('csvExport', 'CSV Export'),
+                              icon: _createIconNoSpan('csvExport', beans, null),
+                              action: () => csvCreator.exportDataAsCsv(),
+                          }
+                        : null;
+                case 'excelExport':
+                    return excelCreator
+                        ? {
+                              name: localeTextFunc('excelExport', 'Excel Export'),
+                              icon: _createIconNoSpan('excelExport', beans, null),
+                              action: () => excelCreator.exportDataAsExcel(),
+                          }
+                        : null;
+                case 'separator':
+                    return key;
+                case 'pivotChart':
+                case 'chartRange':
+                    return (chartMenuItemMapper as ChartMenuItemMapper).getChartItems(key);
+                case 'columnFilter':
+                    return menuSvc && column
+                        ? {
+                              name: localeTextFunc('columnFilter', 'Column Filter'),
+                              icon: _createIconNoSpan('filter', beans, null),
+                              action: () =>
+                                  menuSvc.showFilterMenu({
+                                      column,
+                                      buttonElement: sourceElement(),
+                                      containerType: 'columnFilter',
+                                      positionBy: 'button',
+                                  }),
+                          }
+                        : null;
+                case 'columnChooser': {
+                    const headerPosition = focusSvc.focusedHeader;
+                    return colChooserFactory
+                        ? {
+                              name: localeTextFunc('columnChooser', 'Choose Columns'),
+                              icon: _createIconNoSpan('columns', beans, null),
+                              action: () =>
+                                  (colChooserFactory as ColumnChooserFactory).showColumnChooser({
+                                      column,
+                                      eventSource: sourceElement(),
+                                      headerPosition,
+                                  }),
+                          }
+                        : null;
+                }
+                case 'sortUnSort':
+                case 'sortAscending':
+                case 'sortDescending':
+                case 'sortAbsoluteAscending':
+                case 'sortAbsoluteDescending': {
+                    if (!sortSvc || !column) {
+                        return null;
+                    }
+
+                    const { fallback, getSortDef } = SORT_MENU_ITEM_TO_MENU_ACTION_PARAMS[key];
+
+                    return {
+                        name: localeTextFunc(key, fallback),
+                        icon: _createIconNoSpan(key, beans, null),
+                        action: () => sortSvc.setSortForColumn(column, getSortDef(column), false, source),
+                    };
+                }
+
+                default: {
+                    _warn(176, { key });
+                    return null;
+                }
+            }
+        };
+
+        for (const menuItemOrString of originalList) {
+            let result: MenuItemDef | 'separator' | null;
+
+            if (typeof menuItemOrString === 'string') {
+                if (menuItemOrString === 'note') {
+                    const noteItems = createNoteMenuItems({
+                        notesSvc,
+                        column,
+                        node,
+                        noteParams,
+                        localeTextFunc,
+                    });
+
+                    if (noteItems.length) {
+                        resultList.push(MENU_ITEM_SEPARATOR, ...noteItems, MENU_ITEM_SEPARATOR);
+                    }
+
+                    continue;
+                }
+
+                result = getStockMenuItem(menuItemOrString, column, sourceElement, source);
+            } else {
+                // Spread to prevent leaking mapped subMenus back into the original menuItem
+                result = { ...menuItemOrString };
+            }
+            // if no mapping, can happen when module is not loaded but user tries to use module anyway
+            if (!result) {
+                continue;
+            }
+
+            const resultDef = result as MenuItemDef;
+            const { subMenu } = resultDef;
+
+            if (subMenu && subMenu instanceof Array) {
+                resultDef.subMenu = this.mapWithStockItems(
+                    subMenu as (DefaultMenuItem | MenuItemDef)[],
+                    column,
+                    node,
+                    noteParams,
+                    sourceElement,
+                    source
+                );
+            }
+
+            if (result != null) {
+                resultList.push(result);
+            }
+        }
+
+        // items could have been removed due to missing modules
+        _normaliseSeparators(resultList, MENU_ITEM_SEPARATOR);
+
+        return resultList;
+    }
+}
+
+function createNoteMenuItems({
+    notesSvc,
+    column,
+    node,
+    noteParams,
+    localeTextFunc,
+}: {
+    notesSvc: Pick<INotesService, 'hasDataSource' | 'getNoteAccess' | 'showNote' | 'setNote'> | undefined;
+    column: AgColumn | null;
+    node: RowNode | null;
+    noteParams: GetNoteParams | undefined;
+    localeTextFunc: LocaleTextFunc;
+}): MenuItemDef[] {
+    const access: INoteAccess | undefined = notesSvc?.hasDataSource()
+        ? noteParams
+            ? notesSvc.getNoteAccess(noteParams)
+            : column && node
+              ? notesSvc.getNoteAccess({ rowNode: node, column })
+              : undefined
+        : undefined;
+
+    if (!access) {
+        return [];
+    }
+
+    const result: MenuItemDef[] = [];
+
+    if (!access.note) {
+        result.push({
+            name: localeTextFunc('addNote', 'Add Note'),
+            shortcut: localeTextFunc('shiftF2', 'Shift+F2'),
+            disabled: !access.canCreate,
+            action: access.canCreate ? () => notesSvc!.showNote(access.params, true) : undefined,
+        });
+
+        return result;
+    }
+
+    if (access.canView && (access.isReadOnly || access.isSuppressed)) {
+        result.push({
+            name: localeTextFunc('viewNote', 'View Note'),
+            shortcut: localeTextFunc('shiftF2', 'Shift+F2'),
+            action: () => notesSvc!.showNote(access.params, true),
+        });
+    }
+
+    if (!access.isReadOnly && !access.isSuppressed) {
+        result.push({
+            name: localeTextFunc('editNote', 'Edit Note'),
+            shortcut: localeTextFunc('shiftF2', 'Shift+F2'),
+            disabled: !access.canEdit,
+            action: access.canEdit ? () => notesSvc!.showNote(access.params, true) : undefined,
+        });
+    }
+
+    result.push({
+        name: localeTextFunc('deleteNote', 'Remove Note'),
+        disabled: !access.canDelete,
+        action: access.canDelete
+            ? () =>
+                  notesSvc!.setNote({
+                      ...access.params,
+                      note: undefined,
+                  })
+            : undefined,
+    });
+
+    return result;
+}
+
+function createAggregationSubMenu(
+    column: AgColumn,
+    aggFuncSvc: IAggFuncService,
+    valueColsSvc: IColsService,
+    localeTextFunc: LocaleTextFunc
+): MenuItemDef[] {
+    let columnToUse: AgColumn | undefined;
+    if (column.primary) {
+        columnToUse = column;
+    } else {
+        const pivotValueColumn = column.colDef.pivotValueColumn as AgColumn;
+        columnToUse = _exists(pivotValueColumn) ? pivotValueColumn : undefined;
+    }
+
+    const result: MenuItemDef[] = [];
+    if (columnToUse) {
+        const columnIsAlreadyAggValue = columnToUse.isValueActive();
+        const funcNames = aggFuncSvc.getFuncNames(columnToUse);
+
+        result.push({
+            name: localeTextFunc('noAggregation', 'None'),
+            action: () => {
+                valueColsSvc.removeColumns([columnToUse!], 'contextMenu');
+                valueColsSvc.setColumnAggFunc!(columnToUse, undefined, 'contextMenu');
+            },
+            checked: !columnIsAlreadyAggValue,
+        });
+
+        for (const funcName of funcNames) {
+            result.push({
+                name: localeTextFunc(funcName, aggFuncSvc.getDefaultFuncLabel(funcName)),
+                action: () => {
+                    valueColsSvc.setColumnAggFunc!(columnToUse, funcName, 'contextMenu');
+                    valueColsSvc.addColumns([columnToUse!], 'contextMenu');
+                },
+                checked: columnIsAlreadyAggValue && columnToUse.getAggFunc() === funcName,
+            });
+        }
+    }
+
+    return result;
+}

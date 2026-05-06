@@ -1,0 +1,8 @@
+.ag-popup-child {
+    z-index: 5;
+    top: 0;
+}
+
+.ag-popup-child:where(:not(.ag-tooltip-custom)) {
+    box-shadow: var(--ag-popup-shadow);
+}
